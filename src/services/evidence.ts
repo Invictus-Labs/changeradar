@@ -130,6 +130,9 @@ export const BundleSchema = z.strictObject({
 
 export type EvidenceBundle = z.infer<typeof BundleSchema>;
 
+// One run can carry 16 MiB of findings. Bound each result set even for a full workspace export.
+const RUN_BATCH_SIZE = 3;
+
 const iso = (d: Date | null): string | null => (d ? d.toISOString() : null);
 
 function sealBundle(body: Omit<EvidenceBundle, "hashes" | "bundle_hash">): EvidenceBundle {
@@ -191,19 +194,6 @@ export async function buildBundle(
 
   const bundleRuns: EvidenceBundle["impact_runs"] = [];
   for (const run of runs.rows) {
-    const findings = await db.query<EvidenceBundle["impact_runs"][number]["findings"][number]>(
-      `SELECT finding_key, position, origin_id, consumer_id, consumer_kind, consumer_owner, severity, direct, depth, path, hops, path_omitted_hops, change_ids, change_ids_omitted, reason
-         FROM findings WHERE workspace_id = $1 AND run_id = $2 ORDER BY position`,
-      [scope.workspaceId, run.id],
-    );
-    const checks = await db.query<{ check_key: string; node_id: string; state: EvidenceBundle["impact_runs"][number]["checks"][number]["state"]; definition: unknown; result: unknown; started_at: Date; finished_at: Date | null }>(
-      "SELECT check_key, node_id, state, definition, result, started_at, finished_at FROM check_results WHERE workspace_id = $1 AND run_id = $2 ORDER BY check_key COLLATE \"C\"",
-      [scope.workspaceId, run.id],
-    );
-    const events = await db.query<{ from_status: string | null; to_status: string; note: string | null; at: Date }>(
-      "SELECT from_status, to_status, note, at FROM run_events WHERE workspace_id = $1 AND run_id = $2 ORDER BY id",
-      [scope.workspaceId, run.id],
-    );
     bundleRuns.push({
       id: run.id,
       snapshot_id: run.snapshot_id,
@@ -219,15 +209,43 @@ export async function buildBundle(
       allow_superseded: run.allow_superseded,
       assessment_detail: run.assessment,
       unknowns: run.unknowns,
-      findings: findings.rows,
-      checks: checks.rows.map((c) => ({ ...c, started_at: c.started_at.toISOString(), finished_at: iso(c.finished_at) })),
-      events: events.rows.map((e) => ({ ...e, at: e.at.toISOString() })),
+      findings: [],
+      checks: [],
+      events: [],
       error_code: run.error_code,
       error_detail: run.error_detail,
       created_at: run.created_at.toISOString(),
       started_at: iso(run.started_at),
       finished_at: iso(run.finished_at),
     });
+  }
+
+  for (let start = 0; start < bundleRuns.length; start += RUN_BATCH_SIZE) {
+    const batch = bundleRuns.slice(start, start + RUN_BATCH_SIZE);
+    const byId = new Map(batch.map((run) => [run.id, run]));
+    const params = [scope.workspaceId, [...byId.keys()]];
+    const findings = await db.query<{ run_id: string } & EvidenceBundle["impact_runs"][number]["findings"][number]>(
+      `SELECT run_id, finding_key, position, origin_id, consumer_id, consumer_kind, consumer_owner, severity, direct, depth, path, hops, path_omitted_hops, change_ids, change_ids_omitted, reason
+         FROM findings WHERE workspace_id = $1 AND run_id = ANY($2::uuid[]) ORDER BY run_id, position`,
+      params,
+    );
+    for (const { run_id, ...finding } of findings.rows) byId.get(run_id)!.findings.push(finding);
+
+    const checks = await db.query<{ run_id: string; check_key: string; node_id: string; state: EvidenceBundle["impact_runs"][number]["checks"][number]["state"]; definition: unknown; result: unknown; started_at: Date; finished_at: Date | null }>(
+      `SELECT run_id, check_key, node_id, state, definition, result, started_at, finished_at
+         FROM check_results WHERE workspace_id = $1 AND run_id = ANY($2::uuid[]) ORDER BY run_id, check_key COLLATE "C"`,
+      params,
+    );
+    for (const { run_id, started_at, finished_at, ...check } of checks.rows) {
+      byId.get(run_id)!.checks.push({ ...check, started_at: started_at.toISOString(), finished_at: iso(finished_at) });
+    }
+
+    const events = await db.query<{ run_id: string; from_status: string | null; to_status: string; note: string | null; at: Date }>(
+      `SELECT run_id, from_status, to_status, note, at
+         FROM run_events WHERE workspace_id = $1 AND run_id = ANY($2::uuid[]) ORDER BY run_id, id`,
+      params,
+    );
+    for (const { run_id, at, ...event } of events.rows) byId.get(run_id)!.events.push({ ...event, at: at.toISOString() });
   }
 
   // A run bundle carries the definitions its runs recorded AND the ones they asked for by key that have since been
