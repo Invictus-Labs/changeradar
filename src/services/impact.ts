@@ -324,9 +324,14 @@ export async function getImpactRun(ctx: Ctx, principal: Principal, id: string): 
   const found = await ctx.db.query<RunDetailRow>(`SELECT ${RUN_COLUMNS} FROM impact_runs WHERE workspace_id = $1 AND id = $2`, [principal.workspaceId, id]);
   const run = found.rows[0];
   if (!run) throw notFound();
-  const findings = await ctx.db.query<FindingRow>(`SELECT ${FINDING_COLUMNS} FROM findings WHERE workspace_id = $1 AND run_id = $2 ORDER BY position LIMIT 100`, [principal.workspaceId, id]);
-  const total = await ctx.db.query<{ n: number }>("SELECT count(*)::int AS n FROM findings WHERE workspace_id = $1 AND run_id = $2", [principal.workspaceId, id]);
-  const totalFindings = total.rows[0]?.n ?? 0;
+  const pageSize = 100;
+  const findings = await ctx.db.query<FindingRow>(`SELECT ${FINDING_COLUMNS} FROM findings WHERE workspace_id = $1 AND run_id = $2 ORDER BY position LIMIT ${pageSize}`, [principal.workspaceId, id]);
+  // A short first page already contains every matching finding.
+  let totalFindings = findings.rows.length;
+  if (totalFindings === pageSize) {
+    const total = await ctx.db.query<{ n: number }>("SELECT count(*)::int AS n FROM findings WHERE workspace_id = $1 AND run_id = $2", [principal.workspaceId, id]);
+    totalFindings = total.rows[0]?.n ?? 0;
+  }
   const detail = run.assessment ?? {};
   const engine = engineOf(run.assessment, run.status === "COMPLETE");
   const unknownsAll = Array.isArray(run.unknowns) ? run.unknowns : [];

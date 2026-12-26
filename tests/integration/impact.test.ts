@@ -1,4 +1,5 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { getImpactRun } from "../../src/services/impact.js";
 import { billingManifest, clone, e, f, manifest, n, STALE } from "../helpers/builders.js";
 import { count, createHarness, getRun, type Harness, type TestWorkspace } from "../helpers/harness.js";
 import { addOptionalFieldDoc, baselineDoc, fanOutManifest, removeAmountDoc, unverifiedEdgeDoc } from "../helpers/scenario.js";
@@ -303,6 +304,21 @@ describe("impact run validation, lookups and pagination", () => {
     expect((await h.api(ws.viewer, "GET", "/api/v1/impact-runs?status=bogus")).status).toBe(422);
     expect((await h.api(ws.viewer, "GET", "/api/v1/impact-runs?snapshot_id=zzz")).status).toBe(422);
     expect((await h.api(ws.viewer, "GET", `/api/v1/impact-runs?cursor=${Buffer.from('["x","y"]').toString("base64url")}`)).status).toBe(400); // round 4: a malformed run cursor is a 400 INVALID_CURSOR, not a 404
+  });
+
+  it.each([0, 99, 100, 101])("reads the exact total only for a full findings page (%i matches)", async (size) => {
+    const { run } = await assessed(h, ws, fanOutManifest(size), fanOutManifest(size, { dropAmount: true }));
+    const viewer = { ...ws.viewer, workspaceId: ws.id, workspaceName: ws.name, sessionId: UUID_ZERO };
+    const query = vi.spyOn(h.db, "query");
+    try {
+      const view = await getImpactRun(h.ctx, viewer, run.id);
+      expect(view.affected).toHaveLength(Math.min(size, 100));
+      expect(view.totals.findings).toBe(size);
+      expect(view.truncated.findings).toBe(size > 100);
+      expect(query.mock.calls.filter(([sql]) => /FROM findings\b/i.test(sql))).toHaveLength(size < 100 ? 1 : 2);
+    } finally {
+      query.mockRestore();
+    }
   });
 
   it("caps the run view at 100 findings and serves the rest through cursor pagination", async () => {
