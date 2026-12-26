@@ -1,5 +1,6 @@
-import { afterAll, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { buildGraph } from "../../src/services/graph.js";
+import { getBaseline } from "../../src/services/snapshots.js";
 import { billingManifest, clone, e, manifest, n } from "../helpers/builders.js";
 import { FAKE_AWS_KEY, FAKE_GITHUB_TOKEN } from "../helpers/fake-secrets.js";
 import { count, createHarness, type Harness, type TestWorkspace } from "../helpers/harness.js";
@@ -137,6 +138,24 @@ describe("AC-01 POST /api/v1/snapshots", () => {
     expect(res.body.nodes).toHaveLength(7);
     const rebuilt = buildGraph(res.body);
     expect(rebuilt.ok && rebuilt.graph.hash).toBe(snap.body.hash);
+  });
+
+  it("reads the workspace and baseline in one query and keeps their versions distinct", async () => {
+    const w = await h.workspace("Versioned");
+    const viewer = { ...w.viewer, workspaceId: w.id, workspaceName: w.name, sessionId: UUID_ZERO };
+    const query = vi.spyOn(h.db, "query");
+    try {
+      expect(await getBaseline(h.ctx, viewer)).toEqual({ snapshot: null, baseline_version: 0 });
+      expect(query).toHaveBeenCalledTimes(1);
+      const snap = await h.importSnapshot(w.operator, baselineDoc());
+      await h.db.query("UPDATE workspaces SET baseline_version = 7 WHERE id = $1", [w.id]);
+      query.mockClear();
+      expect(await getBaseline(h.ctx, viewer)).toEqual({ snapshot: snap.body, baseline_version: 7 });
+      expect(query).toHaveBeenCalledTimes(1);
+      expect(await getBaseline(h.ctx, { ...viewer, workspaceId: UUID_ZERO })).toEqual({ snapshot: null, baseline_version: 0 });
+    } finally {
+      query.mockRestore();
+    }
   });
 
   it("reports an empty baseline before any import", async () => {
