@@ -90,6 +90,49 @@ describe("AC-10 / AC-13 evidence bundle export, restore into a clean installatio
     expect(bundleText.endsWith("\n")).toBe(true);
   });
 
+  it("reads child evidence in groups of three runs, preserving each run and workspace boundary", async () => {
+    const now = src.now();
+    const read = async (scope: { workspaceId: string; runId?: string }) => {
+      let queries = 0;
+      const db = {
+        ...src.db,
+        query<T>(sql: string, params?: unknown[]) {
+          queries++;
+          return src.db.query<T>(sql, params);
+        },
+      };
+      const result = await buildBundle(db, scope, now);
+      return { result, queries };
+    };
+
+    const other = await src.workspace("Other");
+    const empty = await read({ workspaceId: other.id });
+    expect(empty.result!.impact_runs).toEqual([]);
+    expect(await buildBundle(src.db, { workspaceId: other.id, runId: runIds[0]! }, now)).toBeNull();
+    const snap = await src.importSnapshot(other.operator, baselineDoc());
+    const ids: string[] = [];
+    for (let i = 0; i < 4; i++) {
+      const run = await src.requestRun(other.operator, { snapshot_id: snap.body.id, proposed_manifest: removeAmountDoc(), expected_hash: snap.body.hash });
+      expect(run.status).toBe(202);
+      ids.push(run.body.id);
+    }
+    const four = await read({ workspaceId: other.id });
+    // The clock is fixed, so the id breaks all ties in the run order.
+    expect(four.result!.impact_runs.map((r) => r.id)).toEqual(ids.sort());
+    for (const run of four.result!.impact_runs) {
+      expect(run).toMatchObject({ status: "QUEUED", findings: [], checks: [], events: [{ to_status: "QUEUED" }] });
+    }
+
+    const three = await read({ workspaceId: ws.id });
+    expect(serializeBundle(three.result!)).toBe(bundleText);
+    for (const run of three.result!.impact_runs) {
+      const single = await read({ workspaceId: ws.id, runId: run.id });
+      expect(single.queries).toBe(7);
+      expect(single.result!.impact_runs).toEqual([run]);
+    }
+    expect([empty.queries, three.queries, four.queries]).toEqual([4, 7, 10]);
+  });
+
   it("restores into a clean installation with every id, hash and reference preserved", async () => {
     const dst = await createHarness();
     try {
