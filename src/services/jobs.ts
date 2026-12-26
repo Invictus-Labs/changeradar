@@ -128,11 +128,17 @@ export async function reapExhausted(
   clock: Clock,
   onDead: (tx: Queryable, job: Job) => Promise<void>,
 ): Promise<Job[]> {
+  const now = clock.now();
+  const expired = "state = 'running' AND lease_until < $1 AND attempt >= max_attempts";
+  // Skip BEGIN/COMMIT on empty polls. The UPDATE rechecks eligibility if another worker wins the race.
+  const pending = await db.query(`SELECT 1 FROM jobs WHERE ${expired} LIMIT 1`, [now]);
+  if (!pending.rows.length) return [];
+
   return db.transaction(async (tx) => {
     const result = await tx.query<Job>(
       `UPDATE jobs SET state = 'dead', lease_until = NULL, last_error = COALESCE(last_error, 'lease expired on final attempt'), updated_at = $1
-        WHERE state = 'running' AND lease_until < $1 AND attempt >= max_attempts RETURNING *`,
-      [clock.now()],
+        WHERE ${expired} RETURNING *`,
+      [now],
     );
     for (const job of result.rows) await onDead(tx, job);
     return result.rows;
