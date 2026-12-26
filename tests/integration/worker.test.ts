@@ -1,8 +1,8 @@
 import http from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { defaultSettings } from "../../src/platform/context.js";
-import { assertLease, claimJob, completeWith, extendLease, LeaseLostError } from "../../src/services/jobs.js";
+import { assertLease, claimJob, completeWith, extendLease, LeaseLostError, reapExhausted } from "../../src/services/jobs.js";
 import { relayOutboxOnce, runWorkerOnce, SimulatedCrash, startWorker } from "../../src/workers/worker.js";
 import { startFixture, type Fixture } from "../helpers/fixture-server.js";
 import { count, createHarness, getRun, type Harness, type TestWorkspace } from "../helpers/harness.js";
@@ -250,6 +250,29 @@ describe("AC-13 leases: bounded claims, restart reclaim, fencing", () => {
     expect(await h.drain()).toBe(2);
     expect(await count(h.db, "findings", "run_id = $1", [runId])).toBe(before);
     expect(await count(h.db, "jobs", "state = 'done'")).toBeGreaterThan(2);
+  });
+
+  it("skips empty reaper transactions and still reaps a final lease exactly once after expiry", async () => {
+    const { runId } = await queueRun(h, ws);
+    await h.db.query("UPDATE jobs SET max_attempts = 1 WHERE object_id = $1", [runId]);
+    const job = await claimJob(h.db, "lost-worker", h.ctx.clock, 60);
+    expect(job?.object_id).toBe(runId);
+    h.advance(60); // equality still belongs to the lease holder
+    const transaction = vi.spyOn(h.db, "transaction");
+    try {
+      expect(await runWorkerOnce(h.ctx)).toEqual({ result: "idle", job: null });
+      expect(transaction).not.toHaveBeenCalled();
+    } finally {
+      transaction.mockRestore();
+    }
+    h.advance(1);
+    await expect(reapExhausted(h.db, h.ctx.clock, async () => { throw new Error("callback failed"); })).rejects.toThrow("callback failed");
+    expect(await count(h.db, "jobs", "object_id = $1 AND state = 'running'", [runId])).toBe(1);
+    const onDead = vi.fn(async () => undefined);
+    const reap = () => reapExhausted(h.db, h.ctx.clock, onDead);
+    const jobs = (await Promise.all([reap(), reap()])).flat();
+    expect(jobs.map((j) => j.id)).toEqual([job!.id]);
+    expect(onDead).toHaveBeenCalledTimes(1);
   });
 
   it("the poll loop drains queued runs and stops cleanly", async () => {
