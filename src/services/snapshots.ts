@@ -244,13 +244,18 @@ export async function getSnapshot(ctx: Ctx, principal: Principal, id: string): P
 /** The workspace baseline: the snapshot new impact runs are assessed against. */
 export async function getBaseline(ctx: Ctx, principal: Principal): Promise<{ snapshot: SnapshotSummary | null; baseline_version: number }> {
   requireRole(principal, "viewer");
-  const ws = await ctx.db.query<{ baseline_snapshot_id: string | null; baseline_version: number }>(
-    "SELECT baseline_snapshot_id, baseline_version FROM workspaces WHERE id = $1",
+  type BaselineRow = (SnapshotRow | { id: null; baseline_snapshot_id: string | null }) & { workspace_baseline_version: number };
+  const ws = await ctx.db.query<BaselineRow>(
+    `SELECT ${SNAPSHOT_COLUMNS}, w.baseline_version AS workspace_baseline_version
+       FROM workspaces w
+       LEFT JOIN snapshots s ON s.workspace_id = w.id AND s.id = w.baseline_snapshot_id
+      WHERE w.id = $1`,
     [principal.workspaceId],
   );
   const row = ws.rows[0];
-  if (!row?.baseline_snapshot_id) return { snapshot: null, baseline_version: row?.baseline_version ?? 0 };
-  return { snapshot: await getSnapshot(ctx, principal, row.baseline_snapshot_id), baseline_version: row.baseline_version };
+  if (!row?.baseline_snapshot_id) return { snapshot: null, baseline_version: row?.workspace_baseline_version ?? 0 };
+  if (row.id === null) throw notFound();
+  return { snapshot: summarize(row), baseline_version: row.workspace_baseline_version };
 }
 
 /** The stored normalized manifest. Operator and admin only: the viewer role reads redacted reports. */
