@@ -23,7 +23,7 @@ describe("scripts/durability-proof-pg17.mjs (dry run, no Docker needed)", () => 
     expect(plan.steps).toHaveLength(10);
     expect(plan.steps.join("\n")).toMatch(/kill -9/);
     expect(plan.steps.join("\n")).toMatch(/endpoint hit exactly once/);
-    expect(plan.steps.join("\n")).toMatch(/restart PostgreSQL/);
+    expect(plan.steps.join("\n")).toMatch(/restart PostgreSQL \(stop\/start same container\)/);
     expect(plan.steps.join("\n")).toMatch(/pg_dump/);
   });
 
@@ -52,20 +52,71 @@ describe("scripts/durability-proof-pg17.mjs (dry run, no Docker needed)", () => 
     expect(text).toMatch(/const container = `changeradar-durability-\$\{suffix\}`/);
     expect(text).toMatch(/\["rm", "-f", container\]/);
     expect(text).not.toMatch(/docker["'], \["(?:kill|stop|rm)["'],[^\]]*\$\(/);
-    // Published on loopback only, on a port chosen BEFORE the container exists so it is the same after `docker restart`.
+    // Published on loopback only, on a port chosen BEFORE the container exists so it is the same after stop/start.
     expect(text).toMatch(/const pgPort = await freePort\(\)/);
     expect(text).toMatch(/"-p", `127\.0\.0\.1:\$\{pgPort\}:5432`/);
     expect(text).not.toMatch(/"-p", "127\.0\.0\.1::5432"/);
   });
 
-  it("the container survives `docker restart` (no --rm, removed by exact name) and the poller stops only after five consecutive 200 samples", () => {
+  it("the same container survives a controlled stop and start (bounded commands, no --rm, removed by exact name)", () => {
     const text = readFileSync(script, "utf8");
     expect(text).toMatch(/execFileSync\("docker", \["run", "-d", "--name", container,/);
     expect(text).not.toMatch(/"run", "-d", "--rm"/);
     expect(text).toMatch(/\["rm", "-f", container\]/);
-    expect(text).toMatch(/seen\.slice\(-5\)\.every\(\(s\) => s === 200\)/);
-    // The wait comes before the poller is stopped.
-    expect(text.indexOf("five consecutive ready answers")).toBeLessThan(text.indexOf("done = true;"));
+    expect(text).toMatch(/execFileSync\("docker", \["stop", "-t", "2", container\], \{ stdio: "ignore", timeout: 30_000 \}\)/);
+    expect(text).toMatch(/execFileSync\("docker", \["start", container\], \{ stdio: "ignore", timeout: 30_000 \}\)/);
+    expect(text).not.toMatch(/execFileSync\("docker", \["restart"/);
+    expect(text).toMatch(/execFileSync\("docker", \["container", "inspect", "--format", "\{\{\.Id\}\} \{\{\.State\.Status\}\}", container\], \{ encoding: "utf8", timeout: 10_000 \}\)/);
+    expect(text).toMatch(/expect\(\/\^\[a-f0-9\]\{64\}\$\/\.test\(id\)/);
+    const beforeStop = text.indexOf("const beforeStop = inspectContainer();");
+    const stop = text.indexOf('"stop", "-t", "2", container');
+    const stopped = text.indexOf("const stopped = inspectContainer();");
+    const down = text.indexOf('const down = await health("ready")');
+    const start = text.indexOf('"start", container');
+    const restarted = text.indexOf("const restarted = inspectContainer();");
+    const port = text.indexOf("const restartedPort");
+    const order = [beforeStop, stop, stopped, down, start, restarted, port];
+    expect(order.every((i) => i > 0)).toBe(true);
+    expect(order).toEqual(order.slice().sort((a, b) => a - b));
+    expect(text.slice(beforeStop, stop)).toMatch(/expect\(beforeStop\.state === "running"/);
+    expect(text.slice(stopped, down)).toMatch(/expect\(stopped\.id === beforeStop\.id && stopped\.state === "exited"/);
+    expect(text.slice(restarted, port)).toMatch(/expect\(restarted\.id === beforeStop\.id && restarted\.state === "running"/);
+  });
+
+  it("requires a real database-unavailable 503 and live 200 while PostgreSQL is stopped, with both processes still alive", () => {
+    const text = readFileSync(script, "utf8");
+    const stop = text.indexOf('"stop", "-t", "2", container');
+    const start = text.indexOf('"start", container');
+    expect(stop).toBeGreaterThan(0);
+    expect(start).toBeGreaterThan(stop);
+    expect(text).toMatch(/fetch\(`http:\/\/127\.0\.0\.1:\$\{apiPortA\}\/api\/v1\/health\/\$\{endpoint\}`, \{ signal: AbortSignal\.timeout\(15_000\) \}\)/);
+    expect(text).toMatch(/retryAfter: res\.headers\.get\("retry-after"\)/);
+    expect(text.slice(0, stop)).toMatch(/const before = await health\("ready"\);\s*expect\(before\.status === 200 && before\.json\?\.status === "ready"/);
+    const stopped = text.slice(stop, start);
+    expect(stopped).toMatch(/await until\("503 NOT_READY \(database_unavailable\) while PostgreSQL is stopped"/);
+    expect(stopped).toMatch(/const down = await health\("ready"\);\s*expect\(down\.status === 503 && down\.json\?\.error\?\.code === "NOT_READY" && down\.json\?\.error\?\.message === "Service is not ready \(database_unavailable\)"/);
+    expect(stopped).toMatch(/expect\(down\.retryAfter === "5"/);
+    expect(stopped).toMatch(/const live = await health\("live"\);\s*expect\(live\.status === 200 && live\.json\?\.status === "ok"/);
+    expect(stopped).toMatch(/expect\(serverA\.exitCode === null && serverA\.signalCode === null/);
+    expect(stopped).toMatch(/expect\(workerA\.exitCode === null && workerA\.signalCode === null/);
+  });
+
+  it("counts five fresh consecutive ready 200s after the start, resetting the count on any failed request or answer", () => {
+    const text = readFileSync(script, "utf8");
+    const start = text.indexOf('"start", container');
+    const count = text.indexOf("let consecutiveReady = 0;");
+    const port = text.indexOf("const restartedPort");
+    expect(start).toBeGreaterThan(0);
+    expect(count).toBeGreaterThan(start);
+    expect(port).toBeGreaterThan(count);
+    const recovery = text.slice(count, port);
+    expect(recovery).toMatch(/await until\("five consecutive ready answers after the start"/);
+    expect(recovery).toMatch(/const ready = await health\("ready"\);\s*expect\(ready\.status === 200 && ready\.json\?\.status === "ready"[^;]+;\s*consecutiveReady \+= 1;/);
+    expect(recovery).toMatch(/catch \(error\) \{\s*consecutiveReady = 0;\s*throw error;\s*\}/);
+    expect(recovery).toMatch(/return consecutiveReady === 5;/);
+    expect(text.slice(port, text.indexOf("const afterRestart"))).toMatch(/expect\(restartedPort === pgPort/);
+    expect(text.slice(port, text.indexOf("const afterRestart"))).toMatch(/expect\(serverA\.exitCode === null && serverA\.signalCode === null/);
+    expect(text.slice(port, text.indexOf("const afterRestart"))).toMatch(/expect\(workerA\.exitCode === null && workerA\.signalCode === null/);
   });
 
   it("the password never goes on a command line: it reaches the container through a private env file", () => {
@@ -90,11 +141,13 @@ describe("scripts/durability-proof-pg17.mjs (dry run, no Docker needed)", () => 
     const before = text.indexOf('process.kill(workerA.pid, "SIGSTOP")');
     const request = text.indexOf("runQueued = requested.json.id");
     const queuedBefore = text.indexOf("beforeRestart === \"QUEUED\"");
-    const restart = text.indexOf('"restart", "-t", "2", container');
+    const stop = text.indexOf('"stop", "-t", "2", container');
+    const start = text.indexOf('"start", container');
     const queuedAfter = text.indexOf("afterRestart === \"QUEUED\"");
     const resume = text.indexOf('process.kill(workerA.pid, "SIGCONT")');
-    expect([before, request, queuedBefore, restart, queuedAfter, resume].every((i) => i > 0)).toBe(true);
-    expect([before, request, queuedBefore, restart, queuedAfter, resume]).toEqual([before, request, queuedBefore, restart, queuedAfter, resume].slice().sort((a, b) => a - b));
+    const order = [before, request, queuedBefore, stop, start, queuedAfter, resume];
+    expect(order.every((i) => i > 0)).toBe(true);
+    expect(order).toEqual(order.slice().sort((a, b) => a - b));
     expect(text).toMatch(/the worker died instead of recovering from the PostgreSQL restart/);
   });
 });

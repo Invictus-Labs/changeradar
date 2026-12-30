@@ -6,16 +6,17 @@
 //   npm run durability:pg17
 //
 // What it proves, in order, against a throwaway `postgres:17-alpine` container (published on 127.0.0.1 only, on a
-// FIXED free port chosen before the container starts so that it is the same after `docker restart`, with a generated
+// FIXED free port chosen before the container starts so that it is the same after a stop and start, with a generated
 // password that is passed through a private env file and never on a command line, removed at the end, also on SIGINT
 // and SIGTERM; it never touches any other container or volume):
 //   1. a run with a live contract check that HANGS is started by a SEPARATE worker process, the worker is killed with
 //      `kill -9` while the check is in flight, a new worker is started, and the lease is reclaimed: the check ends
 //      UNKNOWN, the run is INCOMPLETE, the run history shows the reclaim, and the external endpoint was hit EXACTLY ONCE
 //      (an uncertain outcome is preserved, never re-run to a pass);
-//   2. PostgreSQL is restarted (`docker restart`) while a run is verifiably QUEUED (the worker is paused with SIGSTOP, and
-//      the run's status is read from the database immediately before the restart and again after it): /health/ready goes
-//      503 NOT_READY and then 200 again, the API survives, the worker is resumed and survives, and the queued run
+//   2. PostgreSQL is restarted (stop and start of the same container) while a run is verifiably QUEUED (the worker is
+//      paused with SIGSTOP, and the run's status is read from the database before the stop and after the start):
+//      /health/ready answers 503 NOT_READY (database_unavailable) with Retry-After while stopped, /health/live stays 200, then
+//      /health/ready answers 200 five consecutive times after the start; the API survives, the worker resumes, and the run
 //      completes exactly once with the expected findings (nothing lost, nothing duplicated);
 //   3. `pg_dump` of the database is restored into a CLEAN second database served by a second installation: snapshot
 //      ids and hashes, run ids and verdicts, finding ids and the JSON report hash are identical, and the application
@@ -43,7 +44,7 @@ export const STEPS = [
   "baseline snapshot, hanging contract check, run requested",
   "kill -9 the worker while the check is in flight",
   "restart the worker: lease reclaimed, check UNKNOWN, run INCOMPLETE, endpoint hit exactly once",
-  "restart PostgreSQL with a run verifiably queued: not ready, then ready",
+  "restart PostgreSQL (stop/start same container) with a run verifiably queued: not ready but live, then ready",
   "the queued run completed exactly once, nothing lost or duplicated",
   "pg_dump restored into a clean second database, served by a second installation",
   "references preserved: snapshot, run and finding ids, hashes, report hash",
@@ -181,7 +182,7 @@ const hangPort = hangServer.address().port;
 const apiPortA = await freePort();
 const apiPortB = await freePort();
 // Chosen before the container exists and published explicitly: a random published port (`-p 127.0.0.1::5432`) is not
-// guaranteed to be the same after `docker restart`, and every connection string below carries this number.
+// guaranteed to be the same after a stop and start, and every connection string below carries this number.
 const pgPort = await freePort();
 
 const envFor = (db, apiPort) => ({
@@ -262,7 +263,7 @@ try {
     const envFile = join(work, "postgres.env");
     writeFileSync(envFile, `POSTGRES_PASSWORD=${pgPassword}\nPOSTGRES_USER=cr\n`, { mode: 0o600 });
     containerCreated = true;
-    // No `--rm`: a container started with it is removed when it stops, and `docker restart` has to be able to stop and start it.
+    // No `--rm`: a container started with it is removed when it stops, and the proof has to start the same container again.
     // Cleanup removes it by its exact generated name.
     execFileSync("docker", ["run", "-d", "--name", container, "--env-file", envFile, "-p", `127.0.0.1:${pgPort}:5432`, "postgres:17-alpine"], { stdio: "ignore" });
     await until("PostgreSQL to accept connections", () => spawnSync("docker", ["exec", container, "pg_isready", "-h", "127.0.0.1", "-U", "cr"], { stdio: "ignore" }).status === 0, 120_000, 1000);
@@ -348,7 +349,7 @@ try {
   let runQueued = "";
   await step(STEPS[6], async () => {
     // Pause the worker so the run cannot finish before the restart: without this a run that takes a few milliseconds is
-    // COMPLETE long before `docker restart` and the step would prove nothing about queued work.
+    // COMPLETE long before PostgreSQL stops and the step would prove nothing about queued work.
     process.kill(workerA.pid, "SIGSTOP");
     workerPaused = true;
     const requested = await apiA("POST", "/impact-runs", { snapshot_id: snapshot.id, proposed_manifest: manifest(false), expected_hash: snapshot.hash, run_checks: false, allow_superseded: true });
@@ -356,35 +357,60 @@ try {
     runQueued = requested.json.id;
     const beforeRestart = psql(dbA, `SELECT status FROM impact_runs WHERE id = '${runQueued}'`);
     expect(beforeRestart === "QUEUED", `the run must be QUEUED when PostgreSQL is restarted, found ${beforeRestart}`);
-    const seen = [];
-    let done = false;
-    const poller = (async () => {
-      while (!done) {
-        try {
-          const res = await fetch(`http://127.0.0.1:${apiPortA}/api/v1/health/ready`);
-          seen.push(res.status);
-        } catch {
-          seen.push(0);
-        }
-        await sleep(100);
+    const serverA = children.get("server-a");
+    const health = async (endpoint) => {
+      const res = await fetch(`http://127.0.0.1:${apiPortA}/api/v1/health/${endpoint}`, { signal: AbortSignal.timeout(15_000) });
+      return { status: res.status, json: await res.json(), retryAfter: res.headers.get("retry-after") };
+    };
+    const inspectContainer = () => {
+      const [id, state] = execFileSync("docker", ["container", "inspect", "--format", "{{.Id}} {{.State.Status}}", container], { encoding: "utf8", timeout: 10_000 }).trim().split(" ");
+      expect(/^[a-f0-9]{64}$/.test(id), "Docker did not report the container id");
+      return { id, state };
+    };
+    const before = await health("ready");
+    expect(before.status === 200 && before.json?.status === "ready", "/health/ready was not ready before the stop");
+    const beforeStop = inspectContainer();
+    expect(beforeStop.state === "running", "the PostgreSQL container was not running before the stop");
+    // Hold the real database outage open for the HTTP observations. Even an asynchronous docker restart can finish
+    // before a readiness request sees the outage, so use two commands on the same owned container.
+    execFileSync("docker", ["stop", "-t", "2", container], { stdio: "ignore", timeout: 30_000 });
+    const stopped = inspectContainer();
+    expect(stopped.id === beforeStop.id && stopped.state === "exited", "the original PostgreSQL container did not stop");
+    await until("503 NOT_READY (database_unavailable) while PostgreSQL is stopped", async () => {
+      const down = await health("ready");
+      expect(down.status === 503 && down.json?.error?.code === "NOT_READY" && down.json?.error?.message === "Service is not ready (database_unavailable)",
+        `/health/ready did not report database_unavailable while stopped (HTTP ${down.status})`);
+      expect(down.retryAfter === "5", "/health/ready did not send Retry-After: 5 while stopped");
+      return true;
+    }, 30_000, 100);
+    const live = await health("live");
+    expect(live.status === 200 && live.json?.status === "ok", "/health/live was not live while PostgreSQL was stopped");
+    expect(serverA.exitCode === null && serverA.signalCode === null, "the API died while PostgreSQL was stopped");
+    expect(workerA.exitCode === null && workerA.signalCode === null, "the worker died while PostgreSQL was stopped");
+    execFileSync("docker", ["start", container], { stdio: "ignore", timeout: 30_000 });
+    await until("PostgreSQL to accept connections again", () => spawnSync("docker", ["exec", container, "pg_isready", "-h", "127.0.0.1", "-U", "cr"], { stdio: "ignore", timeout: 10_000 }).status === 0, 120_000, 500);
+    // Count only new answers after the start. Any failed request or not-ready answer breaks the sequence.
+    let consecutiveReady = 0;
+    await until("five consecutive ready answers after the start", async () => {
+      try {
+        const ready = await health("ready");
+        expect(ready.status === 200 && ready.json?.status === "ready", `/health/ready was not ready after the start (HTTP ${ready.status})`);
+        consecutiveReady += 1;
+      } catch (error) {
+        consecutiveReady = 0;
+        throw error;
       }
-    })();
-    execFileSync("docker", ["restart", "-t", "2", container], { stdio: "ignore" });
-    await until("PostgreSQL to accept connections again", () => spawnSync("docker", ["exec", container, "pg_isready", "-h", "127.0.0.1", "-U", "cr"], { stdio: "ignore" }).status === 0, 120_000, 500);
-    await until("the API to be ready again", async () => (await fetch(`http://127.0.0.1:${apiPortA}/api/v1/health/ready`)).status === 200, 120_000, 500);
-    // The poller's last sample can predate the readiness flip (a 503 taken just before it), which would fail a healthy run:
-    // stop it only after five consecutive samples of its own were 200.
-    await until("five consecutive ready answers from the poller", () => seen.length >= 5 && seen.slice(-5).every((s) => s === 200), 30_000, 100);
-    done = true;
-    await poller;
-    expect(seen.some((s) => s === 503), `/health/ready never answered 503 during the restart (saw ${[...new Set(seen)].join(",")})`);
-    expect(seen.at(-1) === 200, "/health/ready did not end at 200");
+      return consecutiveReady === 5;
+    }, 120_000, 100);
+    const restarted = inspectContainer();
+    expect(restarted.id === beforeStop.id && restarted.state === "running", "the original PostgreSQL container did not restart");
     const restartedPort = Number(execFileSync("docker", ["port", container, "5432/tcp"], { encoding: "utf8" }).split("\n")[0].split(":").pop());
     expect(restartedPort === pgPort, `the published port changed across the restart (${pgPort} to ${restartedPort})`);
-    expect(children.get("server-a").exitCode === null, "the API died during the PostgreSQL restart");
+    expect(serverA.exitCode === null && serverA.signalCode === null, "the API died during the PostgreSQL restart");
+    expect(workerA.exitCode === null && workerA.signalCode === null, "the worker died during the PostgreSQL restart");
     const afterRestart = psql(dbA, `SELECT status FROM impact_runs WHERE id = '${runQueued}'`);
     expect(afterRestart === "QUEUED", `the queued run must survive the restart as QUEUED (nothing lost), found ${afterRestart}`);
-    return `run ${runQueued} QUEUED before and after; ready answers seen: ${[...new Set(seen)].join(",")}, ended 200; API still running`;
+    return `run ${runQueued} QUEUED before and after; container ${container} (${beforeStop.id}) inspected running, exited, running on the same port ${pgPort}; ready 200 before, 503 NOT_READY (database_unavailable) with Retry-After: 5 and live 200 while stopped, five consecutive ready 200 after start; same API and paused worker still running`;
   });
 
   await step(STEPS[7], async () => {
